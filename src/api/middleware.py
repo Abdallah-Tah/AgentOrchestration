@@ -11,12 +11,46 @@ logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
-            token = request.headers.get("Authorization", "")
-            if not token.startswith("Bearer "):
-                return Response(status_code=401, content="Unauthorized")
-        return await call_next(request)
+    _AUTH_STATE_KEYS = ("authenticated", "auth_token")
+
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
+        try:
+            if self._requires_auth(request):
+                token = request.headers.get("Authorization", "")
+                if not token.startswith("Bearer "):
+                    logger.warning(
+                        "Rejected unauthenticated API request: %s %s",
+                        request.method,
+                        request.url.path,
+                    )
+                    return Response(status_code=401, content="Unauthorized")
+                request.state.authenticated = True
+                request.state.auth_token = token
+            return await call_next(request)
+        finally:
+            self._clear_auth_state(request)
+
+    def _requires_auth(self, request: Request) -> bool:
+        if (
+            not request.url.path.startswith("/api/v2")
+            or request.url.path == "/api/v2/auth/token"
+        ):
+            return False
+        return not self._is_cors_preflight(request)
+
+    def _is_cors_preflight(self, request: Request) -> bool:
+        return (
+            request.method == "OPTIONS"
+            and "origin" in request.headers
+            and "access-control-request-method" in request.headers
+        )
+
+    def _clear_auth_state(self, request: Request) -> None:
+        state = getattr(request.state, "_state", {})
+        for key in self._AUTH_STATE_KEYS:
+            state.pop(key, None)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -26,14 +60,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.window = window
         self._requests = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
         client_ip = request.client.host if request.client else "unknown"
         now = time.time()
 
         if client_ip not in self._requests:
             self._requests[client_ip] = []
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client_ip] = [
+            t for t in self._requests[client_ip] if now - t < self.window
+        ]
 
         if len(self._requests[client_ip]) >= self.max_requests:
             return Response(status_code=429, content="Too many requests")
@@ -43,11 +81,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            "%s %s %s %.3fs",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration,
+        )
         return response
 
 # 2019-03-01T18:35:19 update
