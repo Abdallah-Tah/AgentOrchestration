@@ -1,22 +1,41 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.integrations import (
+    IntegrationEndpointService,
+    UnsafeCallbackURLError,
+)
 
 router = APIRouter()
 registry = AgentRegistry()
+integration_endpoints = IntegrationEndpointService()
+
+
+class IntegrationEndpointRegistration(BaseModel):
+    workspace_id: str
+    name: str
+    callback_url: str
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 
@@ -53,6 +72,21 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post("/integrations/endpoints", status_code=201)
+async def register_integration_endpoint(
+    payload: IntegrationEndpointRegistration,
+):
+    try:
+        endpoint = integration_endpoints.register_endpoint(
+            workspace_id=payload.workspace_id,
+            name=payload.name,
+            callback_url=payload.callback_url,
+        )
+    except UnsafeCallbackURLError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return endpoint.public_dict()
 
 # 2019-03-18T11:10:18 update
 
