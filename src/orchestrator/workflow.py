@@ -14,12 +14,20 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        depends_on: Optional[List[str]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.depends_on = list(depends_on or [])
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
@@ -33,8 +41,17 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.audit_log: List[Dict[str, str]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
+        missing_dependencies = [
+            step_id
+            for step_id in step.depends_on
+            if step_id not in self._step_map
+        ]
+        if missing_dependencies:
+            missing = ", ".join(missing_dependencies)
+            raise ValueError(f"Unknown workflow step dependency: {missing}")
         self.steps.append(step)
         self._step_map[step.id] = step
         return self
@@ -68,6 +85,31 @@ class WorkflowManager:
 
         workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
+            blocked_by = [
+                workflow._step_map[step_id]
+                for step_id in step.depends_on
+                if workflow._step_map[step_id].status
+                in {StepStatus.FAILED, StepStatus.SKIPPED}
+            ]
+            if blocked_by:
+                step.status = StepStatus.SKIPPED
+                failed_dependency_ids = ", ".join(
+                    dependency.id
+                    for dependency in blocked_by
+                )
+                step.error = (
+                    "Skipped because dependency did not complete: "
+                    f"{failed_dependency_ids}"
+                )
+                workflow.audit_log.append(
+                    {
+                        "event": "workflow_step_skipped",
+                        "step_id": step.id,
+                        "reason": "dependency_not_completed",
+                    }
+                )
+                continue
+
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
@@ -77,7 +119,12 @@ class WorkflowManager:
                 step.error = str(e)
                 step.status = StepStatus.FAILED
                 workflow.status = StepStatus.FAILED
-                return False
+                continue
+
+        failed_or_skipped = {StepStatus.FAILED, StepStatus.SKIPPED}
+        if any(step.status in failed_or_skipped for step in workflow.steps):
+            workflow.status = StepStatus.FAILED
+            return False
 
         workflow.status = StepStatus.COMPLETED
         return True
